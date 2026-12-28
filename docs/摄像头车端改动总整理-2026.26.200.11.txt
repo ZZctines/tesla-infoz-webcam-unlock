@@ -1,0 +1,214 @@
+=====================================================================
+ 特斯拉摄像头全放开 · 车端改动总整理（2026.26.200.11 / Model 3 Intel MCU）
+ 固件 2026.26.200.11 · INFOZ · x86_64   ·   2026-12-27
+=====================================================================
+
+ 一句话：把车端 3 个 ELF 里的「摄像头能力判断」改成恒 true，
+ 让中国区也能上报 webcam_supported / mobile_dashcam_viewer_enabled 等能力位，
+ 并在 /tmp/dashcam 建两个状态文件，手机端「实时摄像头」「行车记录仪查看器」
+ 「哨兵预览」「远程拍照」「召唤画面」「车内自拍」全部可用。
+
+ 全部为二进制字节补丁，**没有改任何 DataValue / ConfigValue**。
+
+ =====================================================================
+ 0  总览：4 个文件，共 34 处 5 字节补丁 + 2 个状态文件
+ =====================================================================
+  文件                                    点位  新字节     原字节(基线)
+  -------------------------------------- ----  ---------- ------------
+  /usr/tesla/UI/lib/libQtCarGUI.so.1.0.0   12   b0 01 c3 90 90  见 §3
+  /usr/tesla/UI/lib/libQtCarVAPI.so.1.0.0  11   b0 01 c3 90 90  见 §4
+  /usr/tesla/UI/bin/QtCarServer            11   b0 01 c3 90 90  见 §5
+  /usr/tesla/UI/lib/libApVizGodot.so.1.0.0  整包替换（非 dd）     见 §6
+
+  统一 5 字节 = mov al,1 ; ret ; nop ; nop  → 函数恒返回 true
+  FILE 偏移 = ELF 虚拟地址 VA − 0x1000（4 个 ELF 的代码段 delta 都是 0x1000，
+             已按各自 PT_LOAD 段表验证，不是"一律减 0x1000"的假设）
+
+ 补充：libApVizGodot.so 是另一条线（路口俯视4秒 + NOA动画线），
+ 与摄像头无关，属于车机视觉增强，见 §6 末尾；摄像头 3 库才是本条。
+
+ =====================================================================
+ 1  为什么要改 3 个库（三份独立实现）
+ =====================================================================
+  「摄像头能力判断」在 3 个文件里各有一份，互不共用：
+
+   B  libQtCarGUI.so   车机界面：设置页开关是否可见 / 文案 / 哨兵预览
+   C  QtCarServer      手机请求的放行判定（WebcamCommandHandler）
+   D  libQtCarVAPI.so  上报给手机的能力值（webcam_supported 等）
+
+   C 段调用链（不读 GUI 的函数）：
+     QtCarServer 0xB3CD60 WebcamCommandHandler::checkWebcamAllowed
+       -> 0xC25C70 VehicleUtils::webcamEnabled
+          -> 0xC25B70 hasWebcamFeature
+             -> 0xC25960 hasWebcamCapabilities
+                -> 0xC24630 hasWebcamLocale（CN 不在地区集内）
+     vehicle_state 发布 webcam_available / mobile_dashcam_viewer_enabled
+     也是用 QtCarServer 自己的 0xC25C70 / 0xC194F0。
+
+   只改 GUI 时：车机界面放行，但手机点进去仍是
+   「车辆禁用了远程摄像头访问」——因为 C、D 两份没动。
+
+ 还有第二层（容易被忽略）：
+   dashcam-server 的 inputStreamHandler（0x4F1EE3 / 0x2F0EE3、0x4F1F8B / 0x2F0F8B）
+   每次请求都用 os.Stat 检查状态文件 /tmp/dashcam/remote_dashcam_enabled；
+   不建它，短片仍会被判禁用（见 §2）。
+
+ =====================================================================
+ 2  状态文件（/tmp/dashcam/）
+ =====================================================================
+  两个文件（内容只需存在，1 字节 \n 即可）：
+    /tmp/dashcam/remote_dashcam_enabled
+    /tmp/dashcam/remote_photobooth_enabled
+  权限 770、属主 tesla:tesla（同 /tmp/dashcam/ 下已有的其它 tesla:tesla 文件）
+
+  创建命令：
+    mkdir -p /tmp/dashcam
+    printf '\n' > /tmp/dashcam/remote_dashcam_enabled
+    printf '\n' > /tmp/dashcam/remote_photobooth_enabled
+    chmod 770 /tmp/dashcam/remote_dashcam_enabled /tmp/dashcam/remote_photobooth_enabled
+    chown tesla:tesla /tmp/dashcam/remote_dashcam_enabled /tmp/dashcam/remote_photobooth_enabled
+
+  ⚠ /tmp 重启清空 → 每次开机都要重建（可写开机脚本放 /var/car-menu 下，不改系统文件）。
+
+  os.Stat 与写文件的关系：
+   · libQtCarGUI 的 DashCamManager::remoteFeaturesChanged（0x2852100 附近）
+     负责写这两个状态文件（分别对应 remote_dashcam_enabled /
+     remote_photobooth_enabled）。
+   · 文件不存在 → 该业务被判定禁用。
+
+ =====================================================================
+ 3  libQtCarGUI.so.1.0.0  （12 处）
+    基线（原厂）SHA: dc5f69d569ba7d574d623d064c58607cde6e4dbe88482c1c5c64b9a9e6cc03d8
+ =====================================================================
+ FILE 偏移 | 函数 | VA | 原字节
+ ----------|------|----|-------
+ [旧 5 处 · 摄像头放开]
+   63913808 | hasWebcamCapabilities       | 0x3CF4F50 | 55 53 48 83 ec
+   63914208 | hasWebcamFeature            | 0x3CF50E0 | 41 56 53 48 83
+   63868768 | hasMobileDashcamViewer      | 0x3CE9F60 | 55 53 48 83 ec
+   63868896 | mobileDashcamViewerEnabled  | 0x3CE9FE0 | 55 53 48 83 ec
+   55742960 | WebCamSettings::isAvailable | 0x352A1F0 | 48 83 ec 08 e8
+ [新 7 处 · 功能扩展]
+   63913936 | webcamSupportsSummon        | 0x3CF4FD0 | 55 53 48 83 ec    召唤画面
+   63914576 | webcamInteriorOnlyMode      | 0x3CF5250 | 41 54 55 45 31    多视角（非仅内舱）
+   63964320 | hasSentryPreviewsFeature    | 0x3D014A0 | 48 83 ec 08 e8    哨兵预览
+   63964368 | hasSentryPreviewsEnabled    | 0x3D014D0 | 48 83 ec 08 e8    哨兵预览
+   63912960 | webcamSupportsSelfie        | 0x3CF4C00 | e9 0b 36 66 fe    车内自拍（PLT thunk 5B）
+   63867408 | isCabinCameraEnabled        | 0x3CE9A10 | e9 cb e7 66 fe    车内自拍（PLT thunk 5B）
+   63869424 | remotePhotoboothEnabled     | 0x3CEA1F0 | e9 eb df 66 fe    远程拍照（PLT thunk 5B）
+
+ 不改 webcamEnabled（0x3CF51B0）—— 保留 GUI_mobileAccessEnabled &&
+ GUI_mobileCameraAccessEnabled 两个真实开关（用户可在车机上真关）。
+
+ =====================================================================
+ 4  libQtCarVAPI.so.1.0.0  （11 处）
+    基线（原厂）SHA: 9a2649c50874d6e27fdcc5686c0e4788ba2556fd5c3a86588eec34493545f299
+ =====================================================================
+   FILE 偏移 | 函数 | VA | 原字节
+   ---------|------|----|-------
+   [旧 4 处]
+    7612240 | hasWebcamCapabilities       | 0x743750 | 55 53 48 83 ec
+    7612640 | hasWebcamFeature            | 0x7438E0 | 41 56 53 48 83
+    7567200 | hasMobileDashcamViewer      | 0x738760 | 55 53 48 83 ec
+    7567328 | mobileDashcamViewerEnabled  | 0x7387E0 | 55 53 48 83 ec
+   [新 7 处]
+    7612368 | webcamSupportsSummon        | 0x7437D0 | 55 53 48 83 ec
+    7613008 | webcamInteriorOnlyMode      | 0x743A50 | 41 54 55 45 31
+    7662752 | hasSentryPreviewsFeature    | 0x74FCA0 | 48 83 ec 08 e8
+    7662800 | hasSentryPreviewsEnabled    | 0x74FCD0 | 48 83 ec 08 e8
+    7611392 | webcamSupportsSelfie        | 0x743400 | e9 0b 3d e7 ff   (PLT thunk 5B)
+    7565840 | isCabinCameraEnabled        | 0x738210 | e9 cb ee e7 ff   (PLT thunk 5B)
+    7567856 | remotePhotoboothEnabled     | 0x7389F0 | e9 eb e6 e7 ff   (PLT thunk 5B)
+
+ 不改 webcamEnabled（0x7439B0 / FILE 7612848）。
+
+ =====================================================================
+ 5  QtCarServer  （11 处）
+    基线（原厂）SHA: aeea4df4e908aed0c539cfdf6fa5e1b7f9ca78fbe54fd9483b806cd5b555dce2
+ =====================================================================
+   FILE 偏移 | 函数 | VA | 原字节
+   ---------|------|----|-------
+   [旧 4 处]
+    12732768 | hasWebcamCapabilities           | 0xC25960 | 55 53 48 83 ec
+    12733296 | hasWebcamFeature                | 0xC25B70 | 41 54 55 53 48
+    12682176 | hasMobileDashcamViewer          | 0xC193C0 | 55 53 48 83 ec
+    12682480 | mobileDashcamViewerEnabled      | 0xC194F0 | 55 53 48 8d 35
+   [新 7 处]
+    12733024 | webcamSupportsSummon            | 0xC25A60 | 55 53 48 83 ec
+    12733712 | webcamInteriorOnlyMode          | 0xC25D10 | 55 53 48 8d 35
+    12792528 | hasSentryPreviewsFeature        | 0xC342D0 | 41 54 55 53 48
+    12792784 | hasSentryPreviewsEnabled        | 0xC343D0 | 55 53 48 83 ec
+    12731440 | webcamSupportsSelfie            | 0xC25430 | 41 54 55 53 48
+    12683232 | remotePhotoboothEnabled         | 0xC197E0 | 41 54 55 53 48
+    12680288 | isCabinCameraEnabled            | 0xC18C60 | 41 54 55 53 48   (QCS 内完整实现 313B)
+
+ 不改 webcamEnabled（0xC25C70 / FILE 12733552）。
+
+ =====================================================================
+ 6  libApVizGodot.so.1.0.0（视觉增强，与摄像头无关）
+    原厂 SHA 2b302656634bd2acfbfc0e7c4e16c07c253bddf3503e00a7b60e6acda98faa6d
+    当前线上 SHA a8107b0a…43a4a5
+ =====================================================================
+   #34 路口俯视 4 秒保持（多字节新代码，写在旧死代码区 0x141B91..0x141C47）
+   #35 NOA 动画线（0x14B733 1 字节 C1 -> C0）
+   另含车道底色 + 双黄线单笔（in lane_smooth.c 代码页）
+   详见另一份文档（车道平滑版 / 路口鸟瞰视角执行文档）。
+
+ 说明：这个库不是「摄像头 3 库」之一；如果你只想要摄像头功能，§3~§5 就够了。
+
+ =====================================================================
+ 7  checkWebcamAllowed 的 6 个拒绝原因（排查用）
+ =====================================================================
+   QtCarServer 0xB3CD60 的返回原因按顺序：
+     1 disabled                 webcamEnabled 不成立（看 GUI 两开关）
+     2 data_limit_reached       WEBCAM_dataMeterBytes/TimeMs 达限
+     3 unsupported_gear_state   非 P 挡
+     4 sentry_mode_not_active   GUI_sentryModeState 有效非零 / keepClimateOn=2
+     5 invalid_display_state    CD_displayState 不在允许集（默认 0,5,6,7,8,10）
+     6 service_mode_active      GUI_serviceMode 开着
+
+ =====================================================================
+ 8  关键 DV（只读，用 ldvs）
+ =====================================================================
+   ldvs CenterDisplay | grep -iE \
+   'GUI_(mobileCameraAccessEnabled|mobileAccessEnabled|sentryModeState|serviceMode)|\
+    VAPI_(countryCode|connectivityPackage)|FEATURE_webcamEnabled'
+
+   我们实测（补丁后）：
+     FEATURE_webcamEnabled        true
+     GUI_mobileAccessEnabled      true
+     GUI_mobileCameraAccessEnabled true    ← 原厂逻辑自己写入
+     VAPI_connectivityPackage     Premium
+     GUI_serviceMode              false
+     VAPI_countryCode             CN       ← 补丁让 CN 判断不再生效
+     CD_displayState              2        ← 不在允许集，只影响实时直播
+     GUI_sentryModeState          Idle     ← 只影响实时直播（非短片）
+
+   没有同名的 DV 能直接读出 webcam_supported / mobile_dashcam_viewer_enabled
+   （它们是 protobuf 字段名，不是 DataValue），App 侧读到的是 VehicleConfig /
+   VehicleState 的 protobuf 字段。
+
+ =====================================================================
+ 9  实车执行顺序（已实测通过）
+ =====================================================================
+  1) 确认挂载（bind 到 /var/car-menu 副本）还在
+  2) 写 21 处 dd（GUI 7 + VAPI 7 不停服务；QtCarServer 7 先 sv stop）
+  3) 建 /tmp/dashcam 两个状态文件
+  4) sv restart qtcar / qtcar-carserver / qtcar-vehicle
+     ⚠ QtCarServer 的服务名是 **qtcar-carserver**（不是 qtcar-server）
+  5) od 回读 34 处 → 全 b001c39090 即成功
+
+  ps 确认：pidof QtCarServer 拿到新 pid；/proc/<pid>/maps 含 /usr/tesla/UI/bin/QtCarServer。
+  （实测成功：补完后服务正常、手机端功能出现）
+
+ =====================================================================
+ 10  与已有补丁的冲突复核
+ =====================================================================
+  · 改动大全 v8.1 的 GUI/VAPI 项（43 个 seek 等）与本包最小间距 1184 字节
+  · 本包 21 处新 dd 与旧 13 处最小间距 48 字节
+  · QtCarServer 旧 4 处与新 7 处最小间距 256 字节
+  · 无重叠、无重复；每处 5 字节等长覆盖
+  · GUI/VAPI 的 webcamSupportsSelfie / isCabinCameraEnabled /
+    remotePhotoboothEnabled 原本是 5 字节 PLT thunk（jmp rel32），
+    覆盖成 b0 01 c3 90 90 等长，不破坏指令边界
+  · QCS 的 isCabinCameraEnabled 是完整实现（313 B），同样覆盖入口
