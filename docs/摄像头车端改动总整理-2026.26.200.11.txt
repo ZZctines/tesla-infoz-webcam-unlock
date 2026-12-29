@@ -7,6 +7,7 @@
  让中国区也能上报 webcam_supported / mobile_dashcam_viewer_enabled 等能力位，
  并在 /tmp/dashcam 建两个状态文件，手机端「实时摄像头」「行车记录仪查看器」
  「哨兵预览」「远程拍照」「召唤画面」「车内自拍」全部可用。
+ 另 3 处 webcamInteriorOnlyMode（仅内舱限制）改成恒 false，取消 JP 那种「只准看车内」。
 
  全部为二进制字节补丁，**没有改任何 DataValue / ConfigValue**。
 
@@ -15,12 +16,20 @@
  =====================================================================
   文件                                    点位  新字节     原字节(基线)
   -------------------------------------- ----  ---------- ------------
-  /usr/tesla/UI/lib/libQtCarGUI.so.1.0.0   12   b0 01 c3 90 90  见 §3
-  /usr/tesla/UI/lib/libQtCarVAPI.so.1.0.0  11   b0 01 c3 90 90  见 §4
-  /usr/tesla/UI/bin/QtCarServer            11   b0 01 c3 90 90  见 §5
+  /usr/tesla/UI/lib/libQtCarGUI.so.1.0.0   12   11×true + 1×false  见 §3
+  /usr/tesla/UI/lib/libQtCarVAPI.so.1.0.0  11   10×true + 1×false  见 §4
+  /usr/tesla/UI/bin/QtCarServer            11   10×true + 1×false  见 §5
   /usr/tesla/UI/lib/libApVizGodot.so.1.0.0  整包替换（非 dd）     见 §6
 
-  统一 5 字节 = mov al,1 ; ret ; nop ; nop  → 函数恒返回 true
+  两套 5 字节：
+    b0 01 c3 90 90 = mov al,1 ; ret ; nop ; nop  → 恒 true（31 处，能力放开）
+    b0 00 c3 90 90 = mov al,0 ; ret ; nop ; nop  → 恒 false（3 处，取消仅内舱）
+
+  ⚠ 3 处 webcamInteriorOnlyMode 必须恒 false，不是 true：
+    原版只在 JP 返回 true（cmp dword, 0x4a50 = "JP"）；CN 等地区原版就是 false。
+    写成 true 会把车机当成日本区「只准看车内」，多视角/哨兵预览全没了。
+    GUI 63914576 / VAPI 7613008 / QCS 12733712
+
   FILE 偏移 = ELF 虚拟地址 VA − 0x1000（4 个 ELF 的代码段 delta 都是 0x1000，
              已按各自 PT_LOAD 段表验证，不是"一律减 0x1000"的假设）
 

@@ -1,0 +1,75 @@
+=====================================================================
+ 特斯拉摄像头 · 实车操作（webcamInteriorOnlyMode 改恒 false）
+ 固件 2026.26.200.11 / Model 3 Intel MCU (INFOZ)  ·  2026-12-29
+=====================================================================
+
+ 背景（为什么要改）
+ ------------------
+ 之前把 34 处全部打成 b0 01 c3 90 90（恒 true）。反汇编后发现
+ webcamInteriorOnlyMode  这一处语义是反的：
+
+   原版实现（GUI 0x3CF5250 / VAPI 0x743A50 / QCS 0xC25D10 三份相同）:
+     test byte ptr [rbx+0x34], 1     ; countryCode 有效?
+     je   返回 0
+     cmp  dword ptr [rbx+0x4c], 0x4a50   ; 0x4a50 = 'JP'
+     sete r12b                       ; countryCode == "JP" → 返回 true
+
+   → 原版「仅内舱」限制只对日本 (JP) 为 true；CN 等其它地区原版为 false。
+   → 我们打成 true = 把车机当日本区「只准看车内」，多视角/哨兵预览全被砍掉。
+   → 正确：这 3 处改成 恒 false（b0 00 c3 90 90），其余 31 处保持恒 true。
+
+ 本次要改的 3 处（其余 31 处不动）
+ --------------------------------
+   library                      FILE 偏移   VA        期望字节
+   libQtCarGUI.so.1.0.0         63914576    0x3CF5250  b0 00 c3 90 90
+   libQtCarVAPI.so.1.0.0        7613008     0x743A50   b0 00 c3 90 90
+   QtCarServer                  12733712    0xC25D10   b0 00 c3 90 90
+
+ 前提：车端已有 root shell，且 3 个文件已经 bind 到 /var/car-menu 下的副本。
+   G=/usr/tesla/UI/lib/libQtCarGUI.so.1.0.0
+   V=/usr/tesla/UI/lib/libQtCarVAPI.so.1.0.0
+   S=/usr/tesla/UI/bin/QtCarServer
+   CG=/var/car-menu/libGUI.patch
+   CV=/var/car-menu/libVAPI.patch
+   CS=/var/car-menu/QtCarServer.patch
+
+ 0  先看当前值（只读）
+ --------------------
+   for o in 63914576; do printf 'GUI %s: ' "$o"; od -An -tx1 -j "$o" -N 5 "$CG" | tr -d ' \n'; echo; done
+   printf 'VAPI 7613008: ';  od -An -tx1 -j 7613008  -N 5 "$CV" | tr -d ' \n'; echo
+   printf 'QCS  12733712: '; od -An -tx1 -j 12733712 -N 5 "$CS" | tr -d ' \n'; echo
+   # 若显示 b001c39090 = 之前打成 true，需要改成 false
+   # 若显示 b000c39090 = 已是正确的，不用改
+
+ 1  改这 3 处为恒 false（无需停服务）
+ ------------------------------------
+   printf '\xb0\x00\xc3\x90\x90' | dd of="$CG" bs=1 seek=63914576 conv=notrunc
+   printf '\xb0\x00\xc3\x90\x90' | dd of="$CV" bs=1 seek=7613008  conv=notrunc
+   printf '\xb0\x00\xc3\x90\x90' | dd of="$CS" bs=1 seek=12733712 conv=notrunc
+
+ 2  回读校验
+ ----------
+   printf 'GUI 63914576: '; od -An -tx1 -j 63914576 -N 5 "$CG" | tr -d ' \n'; echo   # 期望 b000c39090
+   printf 'VAPI 7613008: '; od -An -tx1 -j 7613008  -N 5 "$CV" | tr -d ' \n'; echo   # 期望 b000c39090
+   printf 'QCS 12733712: '; od -An -tx1 -j 12733712 -N 5 "$CS" | tr -d ' \n'; echo   # 期望 b000c39090
+   # 全部 34 处一起校验（需要 car/cam-verify.sh）:  sh car/cam-verify.sh → OK=34 BAD=0
+
+ 3  让改动生效
+ -------------
+   QtCarServer 需要重启（改了映射文件）。其余 2 个库随 qtcar / qtcar-vehicle:
+   /sbin/sv restart qtcar-carserver     # 服务名是 qtcar-carserver 不是 qtcar-server
+   /sbin/sv restart qtcar-vehicle
+   /sbin/sv restart qtcar
+   # GUI/VAPI 这两个库的补丁跟 qtcar / qtcar-vehicle 一起生效，不用再单独操作
+
+ 4  可选：整包重新打（全新刷机时）
+ -------------------------------
+   省略；全新刷机时用 git 仓库里更新后的 car/cam-patch-dd.sh（已含 3 处 false）。
+
+=====================================================================
+ 其它注意
+=====================================================================
+ - 其余 31 处仍为 b0 01 c3 90 90（恒 true），不要一起改。
+ - /tmp/dashcam 两个状态文件每次开机要重建（remote_dashcam_enabled、
+   remote_photobooth_enabled）。
+ - App 端：bundle id 与 App Group 必须与证书匹配（见 4.63.5 的 celery 包）。

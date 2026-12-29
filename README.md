@@ -28,11 +28,24 @@ Tesla Model 3 / Y **Intel MCU（INFOZ 2026.26.200.11，x86_64）** 上任说中�
 
 | 文件 | 处数 | 新字节 |
 |---|---|---|
-| `/usr/tesla/UI/lib/libQtCarGUI.so.1.0.0` | 12 | `b0 01 c3 90 90` |
-| `/usr/tesla/UI/lib/libQtCarVAPI.so.1.0.0` | 11 | `b0 01 c3 90 90` |
-| `/usr/tesla/UI/bin/QtCarServer` | 11 | `b0 01 c3 90 90` |
+| `/usr/tesla/UI/lib/libQtCarGUI.so.1.0.0` | 12（11 true + 1 false） | `b0 01 c3 90 90` / `b0 00 c3 90 90` |
+| `/usr/tesla/UI/lib/libQtCarVAPI.so.1.0.0` | 11（10 true + 1 false） | `b0 01 c3 90 90` / `b0 00 c3 90 90` |
+| `/usr/tesla/UI/bin/QtCarServer` | 11（10 true + 1 false） | `b0 01 c3 90 90` / `b0 00 c3 90 90` |
 
-`b0 01 c3 90 90` = `mov al,1 ; ret ; nop ; nop` —— 函数恒返回 true。
+- `b0 01 c3 90 90` = `mov al,1 ; ret ; nop ; nop` → **恒 true**（能力放开，共 31 处）
+- `b0 00 c3 90 90` = `mov al,0 ; ret ; nop ; nop` → **恒 false**（取消限制，共 3 处）
+
+### ⚠ `webcamInteriorOnlyMode` 必须恒 false（不是 true）
+
+原版是「**仅内舱**」限制开关，只在 **JP 返回 true**（`cmp dword, 0x4a50` = `"JP"`），
+CN 等其它地区原版就是 false（= 不限区域）。
+
+三处都改成 **`b0 00 c3 90 90` 恒 false**：
+- GUI `63914576` (VA `0x3CF5250`)
+- VAPI `7613008` (VA `0x743A50`)
+- QCS `12733712` (VA `0xC25D10`)
+
+（若误写成 `b0 01`，等于把车机当成日本区「只准看车内」，多视角/哨兵预览全没了。）
 
 **为什么是 3 个库**：摄像头能力判断在 3 个文件里各有一份独立实现，互不共用：
 
@@ -98,19 +111,26 @@ sv restart qtcar / qtcar-carserver / qtcar-vehicle
 ### 回读校验
 
 ```sh
-for off in 63913936 63914576 63964320 63964368 63912960 63867408 63869424; do
-  printf 'GUI %s: ' "$off"; od -An -tx1 -j "$off" -N 5 "$CG" | tr -d ' \n'; echo
-done
-# 期望全部 b001c39090
+# 31 处 true 应为 b001c39090；3 处 interiorOnly 应为 b000c39090
+sh car/cam-verify.sh      # 输出 OK=34 BAD=0
 ```
 
-每处的 `od -An -tx1 -j <offset> -N 5` 都应为 `b001c39090`。
+或手工抽查：
+
+```sh
+for off in 63913936 63964320 63964368 63912960 63867408 63869424; do
+  printf 'GUI %s: ' "$off"; od -An -tx1 -j "$off" -N 5 "$CG" | tr -d ' \n'; echo
+done
+# 期望 b001c39090
+printf 'GUI 63914576 (interiorOnly): '; od -An -tx1 -j 63914576 -N 5 "$CG" | tr -d ' \n'; echo
+# 期望 b000c39090
+```
 
 ---
 
 ## 解锁了什么
 
-- **实时摄像头**（`webcamSupportsSummon` / `webcamInteriorOnlyMode` / `webcamSupportsSelfie`）
+- **实时摄像头**（`webcamSupportsSummon` / `webcamInteriorOnlyMode`=false 取消仅内舱 / `webcamSupportsSelfie`）
 - **车内自拍**（`isCabinCameraEnabled` 等）
 - **远程拍照**（`remotePhotoboothEnabled`）
 - **哨兵预览**（`hasSentryPreviewsFeature` / `hasSentryPreviewsEnabled`）
